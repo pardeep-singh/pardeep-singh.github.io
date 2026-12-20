@@ -2,12 +2,14 @@
 """Fetch GitHub, Kaggle and Coursera activity and report what the site is missing.
 
 Usage:
-    python3 -I fetch_sources.py --site <site-root> [--since YYYY-MM-DD] [--out data.json]
+    python3 -I fetch_sources.py --site <site-root> [--since YYYY-MM-DD] [--out data.json] [--update-counts]
 
 Prints a plain-text report to stdout. Every item carries `on_site` (its URL appears in
 one of the site's *.html files) and `excluded` (it matches a line in ../exclude.txt).
 `--since` defaults to the date of the last commit that touched a page in the site.
 Each source fails independently; errors are listed at the top of the report.
+`--update-counts` rewrites each <span data-merged-prs="owner/repo">N</span> in the pages
+with that repo's current merged PR count; the weekly Action runs it.
 """
 import argparse
 import datetime as dt
@@ -25,6 +27,8 @@ KAGGLE_USER = "pardeep19singh"
 COURSERA_PROFILE = "https://www.coursera.org/learner/pardeep-singh"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
 EXCLUDE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "exclude.txt")
+COUNTS_COMMIT = "Update merged PR counts"  # subject of the weekly Action's commits
+COUNT_MARK = re.compile(r'(<span data-merged-prs="([\w.-]+/[\w.-]+)">)(\d+)(</span> merged (PR|pull request))s?')
 
 
 # --- GitHub (via the authenticated gh CLI) -------------------------------------------
@@ -186,7 +190,9 @@ def load_excludes():
 
 
 def default_since(site):
-    out = subprocess.run(["git", "-C", site, "log", "-1", "--format=%cs", "--", "*.html"],
+    # The weekly Action's count bumps are not a content refresh, so they don't move the window.
+    out = subprocess.run(["git", "-C", site, "log", "-1", "--format=%cs", "--invert-grep",
+                          f"--grep=^{COUNTS_COMMIT}", "--", "*.html"],
                          capture_output=True, text=True).stdout.strip()
     return out or (dt.date.today() - dt.timedelta(days=90)).isoformat()
 
@@ -211,6 +217,31 @@ def stale_kaggle_stats(stats, text):
         if stats.get(key) is not None:
             checks.append((f"total {key}", str(stats[key]), f"{stats[key]} {key}"))
     return [(label, value) for label, value, needle in checks if needle not in text]
+
+
+def update_counts(site, prs):
+    """Rewrite every <span data-merged-prs="owner/repo">N</span> merged PRs in the pages.
+
+    Returns "page: repo old -> new" lines for the counts that changed."""
+    merged = {}
+    for p in prs:
+        if p["state"] == "merged":
+            merged[p["repo"].lower()] = merged.get(p["repo"].lower(), 0) + 1
+    changes = []
+    for path in sorted(glob.glob(os.path.join(site, "*.html"))):
+        html = open(path, encoding="utf-8").read()
+
+        def repl(m):
+            n = merged.get(m.group(2).lower(), 0)
+            if str(n) != m.group(3):
+                changes.append(f"{os.path.basename(path)}: {m.group(2)} {m.group(3)} -> {n}")
+            return f"{m.group(1)}{n}{m.group(4)}{'' if n == 1 else 's'}"
+
+        new = COUNT_MARK.sub(repl, html)
+        if new != html:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new)
+    return changes
 
 
 def lately_block(site):
@@ -254,7 +285,9 @@ def lately_candidates(data, lately):
 
 
 def report(data, since, errors):
+    """Plain-text report, and how many new items it lists (the Lately section not counted)."""
     lines = [f"Changes since {since}", ""]
+    n_new = 0
     for src, err in errors.items():
         lines.append(f"ERROR {src}: {err}")
     if errors:
@@ -274,10 +307,12 @@ def report(data, since, errors):
             merged = sum(p["state"] == "merged" for p in all_repo)
             lines.append(f"{repo}  (all time: {merged} merged, "
                          f"{sum(p['state'] == 'open' for p in all_repo)} open)")
+            n_new += len(prs)
             for p in sorted(prs, key=lambda p: p["date"], reverse=True):
                 lines.append(f"  {p['date']}  {p['state']:<6}  {p['title']}  {p['url']}")
         lines.append("== GitHub repos (own, not on the site)")
         for r in new(gh["repos"]):
+            n_new += 1
             lines.append(f"  {r['date']}  {r['name']}  {r['description']}  {r['url']}")
         lines.append("")
 
@@ -285,10 +320,12 @@ def report(data, since, errors):
     if kg:
         lines.append("== Kaggle stats the site does not quote (may be stale)")
         for label, value in stale_kaggle_stats(kg["stats"], data["_site_text"]):
+            n_new += 1
             lines.append(f"  {label}: now {value}")
         for section in ("notebooks", "datasets", "models"):
             lines.append(f"== Kaggle {section} (not on the site)")
             for i in new(kg[section]):
+                n_new += 1
                 extra = f"votes {i['votes']}" if "votes" in i else ""
                 if i.get("medal"):
                     extra += f", {i['medal']}"
@@ -306,16 +343,19 @@ def report(data, since, errors):
     if cs:
         lines.append("== Coursera certificates (not on the site)")
         for c in new(cs["certificates"]):
+            n_new += 1
             lines.append(f"  {c['date']}  {c['kind']:<14}  {c['name']}  "
                          f"[{c['issuer'] or 'issuer not given'}]  {c['url'] or 'no certificate'}")
-    return "\n".join(lines)
+    return "\n".join(lines), n_new
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", required=True, help="site root containing the *.html pages")
     ap.add_argument("--since", help="only report items dated on or after YYYY-MM-DD")
-    ap.add_argument("--out", help="write the full annotated data as JSON here")
+    ap.add_argument("--out", help="write the full annotated data as JSON here, with new_items")
+    ap.add_argument("--update-counts", action="store_true",
+                    help='rewrite <span data-merged-prs="owner/repo"> counts in the pages')
     args = ap.parse_args()
 
     text = site_text(args.site)
@@ -333,12 +373,18 @@ def main():
             if isinstance(items, list):
                 annotate(items, text, excludes)
 
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump({"since": since, "errors": errors, **data}, f, indent=2)
+    if args.update_counts and "github" in data:
+        for line in update_counts(args.site, data["github"]["prs"]) or ["no PR counts changed"]:
+            print(f"counts: {line}", file=sys.stderr)
+
+    full = dict(data)
     data["_site_text"] = text
     data["_lately"] = lately_candidates(data, lately_block(args.site))
-    print(report(data, since, errors))
+    text_report, n_new = report(data, since, errors)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump({"since": since, "errors": errors, "new_items": n_new, **full}, f, indent=2)
+    print(text_report)
     return 1 if len(errors) == 3 else 0
 
 

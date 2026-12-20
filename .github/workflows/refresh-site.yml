@@ -1,0 +1,61 @@
+name: Refresh site content
+
+on:
+  schedule:
+    - cron: "29 3 * * 1"  # Mondays, 03:29 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pages: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # --since is read from the history of the pages
+
+      - name: Fetch new work and update merged PR counts
+        run: >
+          python3 -I .claude/skills/refresh-site-content/scripts/fetch_sources.py
+          --site . --update-counts --out "$RUNNER_TEMP/refresh.json" > "$RUNNER_TEMP/report.txt"
+
+      - name: Commit changed counts
+        run: |
+          git diff --quiet -- '*.html' && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*.html'
+          git commit -m "Update merged PR counts"
+          git push
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" > /dev/null
+
+      - name: Open, update or close the refresh issue
+        run: |
+          label=site-refresh
+          gh label create "$label" --color ff3300 --force \
+            --description "Weekly report of work the site does not mention yet" > /dev/null
+          issue=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+          n=$(jq '.new_items + (.errors | length)' "$RUNNER_TEMP/refresh.json")
+          if [ "$n" -eq 0 ]; then
+            [ -z "$issue" ] || gh issue close "$issue" --comment "Nothing new to add this week."
+            exit 0
+          fi
+          {
+            echo "The weekly check found $n item(s) the site does not mention yet."
+            echo "Run the \`refresh-site-content\` skill to draft the updates. This issue closes itself once the report is empty."
+            echo
+            echo '```'
+            head -c 60000 "$RUNNER_TEMP/report.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "New work to add to the site" --label "$label" --body-file "$RUNNER_TEMP/body.md"
+          fi
