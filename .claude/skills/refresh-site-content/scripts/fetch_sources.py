@@ -45,6 +45,11 @@ def fetch_github():
     for page in range(1, 11):
         res = gh_api("search/issues", f"q=author:{GITHUB_USER} is:pr -user:{GITHUB_USER}",
                      "per_page=100", f"page={page}")
+        # Search can answer with a partial or empty result instead of an error; treat both
+        # as failures, or the weekly Action would write those numbers onto the site.
+        if res.get("incomplete_results") or not res["total_count"]:
+            raise RuntimeError(f"search returned {res['total_count']} PRs "
+                               f"(incomplete_results={res.get('incomplete_results')})")
         for it in res["items"]:
             merged = (it.get("pull_request") or {}).get("merged_at")
             prs.append({
@@ -222,26 +227,32 @@ def stale_kaggle_stats(stats, text):
 def update_counts(site, prs):
     """Rewrite every <span data-merged-prs="owner/repo">N</span> merged PRs in the pages.
 
-    Returns "page: repo old -> new" lines for the counts that changed."""
+    A merged PR cannot be unmerged, so a count is never lowered: a drop means GitHub
+    returned bad data. Returns ("page: repo old -> new" lines for counts that changed,
+    the same lines for drops that were refused)."""
     merged = {}
     for p in prs:
         if p["state"] == "merged":
             merged[p["repo"].lower()] = merged.get(p["repo"].lower(), 0) + 1
-    changes = []
+    changes, refused = [], []
     for path in sorted(glob.glob(os.path.join(site, "*.html"))):
         html = open(path, encoding="utf-8").read()
 
         def repl(m):
-            n = merged.get(m.group(2).lower(), 0)
-            if str(n) != m.group(3):
-                changes.append(f"{os.path.basename(path)}: {m.group(2)} {m.group(3)} -> {n}")
+            n, old = merged.get(m.group(2).lower(), 0), int(m.group(3))
+            line = f"{os.path.basename(path)}: {m.group(2)} {old} -> {n}"
+            if n < old:
+                refused.append(line)
+                n = old
+            elif n != old:
+                changes.append(line)
             return f"{m.group(1)}{n}{m.group(4)}{'' if n == 1 else 's'}"
 
         new = COUNT_MARK.sub(repl, html)
         if new != html:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(new)
-    return changes
+    return changes, refused
 
 
 def lately_block(site):
@@ -374,8 +385,11 @@ def main():
                 annotate(items, text, excludes)
 
     if args.update_counts and "github" in data:
-        for line in update_counts(args.site, data["github"]["prs"]) or ["no PR counts changed"]:
+        changes, refused = update_counts(args.site, data["github"]["prs"])
+        for line in changes or ["no PR counts changed"]:
             print(f"counts: {line}", file=sys.stderr)
+        if refused:
+            errors["counts"] = "kept counts that GitHub reported lower: " + "; ".join(refused)
 
     full = dict(data)
     data["_site_text"] = text
@@ -385,7 +399,7 @@ def main():
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump({"since": since, "errors": errors, "new_items": n_new, **full}, f, indent=2)
     print(text_report)
-    return 1 if len(errors) == 3 else 0
+    return 1 if {"github", "kaggle", "coursera"} <= errors.keys() else 0
 
 
 if __name__ == "__main__":
