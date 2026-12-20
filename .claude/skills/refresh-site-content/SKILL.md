@@ -17,11 +17,13 @@ python3 -I .claude/skills/refresh-site-content/scripts/fetch_sources.py --site .
 - An item counts as already on the site when its URL appears in any `*.html` file. Items matching `exclude.txt` are never suggested.
 - Each source fails on its own. Report any `ERROR` line to the user rather than guessing. The most common one is a Coursera layout change; in that case, read `--out` and the page itself.
 
+A weekly GitHub Action (`.github/workflows/refresh-site.yml`) runs the same script with `--update-counts`: it commits changed counts as "Update merged PR counts" (these commits don't move the default `--since`) and keeps one open `site-refresh` issue with the report while it lists anything new. When that issue is open, start from it.
+
 ## 2. Decide what belongs on the site
 
 The site lists highlights, not every item. Propose changes; don't paste everything the script finds.
 
-- **Open source** (`projects.html`): one dated entry per upstream project. When a project gets new merged PRs, update its count and date span, and fold notable PRs into the theme bullets. Mention open PRs as "In review" and move them to merged once they land. Skip PRs that were closed without merging. If a repo has a new burst of work, it may also belong in "Lately" on `index.html`.
+- **Open source** (`projects.html`): one dated entry per upstream project. When a project gets new merged PRs, update its count and date span, and fold notable PRs into the theme bullets. Write every merged PR count as `<span data-merged-prs="owner/repo">N</span> merged PRs` so `--update-counts` can keep it current; keep other numbers out of prose that would go stale. Mention open PRs as "In review" and move them to merged once they land. Skip PRs that were closed without merging. If a repo has a new burst of work, it may also belong in "Lately" on `index.html`.
 - **Own repos**: add a new non-fork repo only if it is real work. Ask about anything that looks like a test, an assignment or a fork of a course.
 - **Kaggle**: update the stats sentence on `projects.html` whenever the "may be stale" section lists something. Add a notebook to a themed row when it has a medal or represents new work (for example a new LLM fine-tune). Course exercises and one-off experiments can stay off the site. Update dataset download counts when they have changed noticeably.
 - **Coursera** (`experience.html`): follow `dated-items-list-content`. A specialization is one row; fold its courses into it. Name any issuer you inferred.
